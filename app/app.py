@@ -3,6 +3,7 @@ import sys
 import gc
 import json
 import shutil
+import glob
 import logging
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, BackgroundTasks
 from fastapi.staticfiles import StaticFiles
@@ -18,11 +19,12 @@ import zipfile
 import subprocess
 import aiofiles
 from utils import atomic_json_write
-from epub_utils import chapter_metadata, extract_epub_chapters
+from epub_utils import chapter_metadata, extract_epub_chapters, extract_epub_metadata
 from math import ceil
 
 # Import ProjectManager
 from project import ProjectManager
+from book_metadata import metadata_from_filename, metadata_from_state
 from default_prompts import load_default_prompts
 from review_prompts import load_review_prompts
 from persona_prompts import load_persona_prompts
@@ -359,7 +361,7 @@ process_state = {
     "persona": {"running": False, "logs": [], "cancel": False, "process": None},
     "audio": {"running": False, "logs": [], "cancel": False},
     "audacity_export": {"running": False, "logs": []},
-    "m4b_export": {"running": False, "logs": []},
+    "m4b_export": {"running": False, "logs": [], "filename": None},
     "review": {"running": False, "logs": []},
     "lora_training": {"running": False, "logs": []},
     "dataset_gen": {"running": False, "logs": []},
@@ -465,6 +467,20 @@ async def read_favicon():
         return FileResponse(favicon_path, media_type="image/png")
     raise HTTPException(status_code=404, detail="Favicon not found")
 
+def _current_book_metadata():
+    """Return the automatically detected title/author for the current book."""
+    state_path = os.path.join(ROOT_DIR, "state.json")
+    state = {}
+    if os.path.exists(state_path):
+        try:
+            with open(state_path, "r", encoding="utf-8") as source:
+                state = json.load(source)
+        except (json.JSONDecodeError, ValueError):
+            state = {}
+
+    return metadata_from_state(state)
+
+
 @app.get("/api/config")
 async def get_config():
     default_config = {
@@ -564,6 +580,7 @@ async def get_config():
         except (json.JSONDecodeError, ValueError):
             pass
 
+    config["book_metadata"] = _current_book_metadata()
     return config
 
 @app.get("/api/default_prompts")
@@ -620,6 +637,28 @@ def _chapter_source_from_state(state):
     return source, chapters
 
 
+def _epub_chapters_from_state(state):
+    """Return chapter definitions (title + heading) from the loaded EPUB.
+
+    Each entry describes one EPUB chapter so the M4B export can reproduce the
+    book's own chapter structure instead of splitting on arbitrary boundaries.
+    """
+    _source, chapters = _chapter_source_from_state(state)
+    result = []
+    for index, chapter in enumerate(chapters):
+        text = chapter.get("text") or ""
+        heading = text.split("\n\n", 1)[0].strip()
+        # Only a short, non-sentence heading is useful as an anchor; long prose
+        # openings are ignored and the chapter title is matched instead.
+        if len(heading) > 100 or heading.endswith((".", "!", "?", "…")):
+            heading = ""
+        result.append({
+            "title": chapter.get("title") or f"Chapter {index + 1}",
+            "heading": heading,
+        })
+    return result
+
+
 def _selected_chapters_text(state, indices):
     """Build a text file containing only the selected EPUB chapters."""
     source, chapters = _chapter_source_from_state(state)
@@ -666,8 +705,10 @@ async def upload_file(file: UploadFile = File(...)):
         content = await file.read()
         await out_file.write(content)
 
+    book_metadata = metadata_from_filename(file.filename)
     chapter_source = None
     chapters = []
+
     # Convert EPUB to plain text and keep chapter structure for selective generation
     if file.filename.lower().endswith('.epub'):
         try:
@@ -678,6 +719,15 @@ async def upload_file(file: UploadFile = File(...)):
         if not chapters:
             os.remove(file_path)
             raise HTTPException(status_code=400, detail="No readable text content found in EPUB.")
+        try:
+            epub_metadata = extract_epub_metadata(file_path)
+        except Exception as e:
+            logger.warning("Could not read EPUB metadata: %s", e)
+            epub_metadata = {}
+        for key in ("title", "author"):
+            if epub_metadata.get(key):
+                book_metadata[key] = epub_metadata[key]
+
         text = "\n\n".join(chapter["text"] for chapter in chapters)
         txt_path = file_path.rsplit('.', 1)[0] + '.txt'
         with open(txt_path, 'w', encoding='utf-8') as f:
@@ -699,6 +749,7 @@ async def upload_file(file: UploadFile = File(...)):
     state = _read_json(state_path, {}) or {}
     state["input_file_path"] = file_path
     state["original_filename"] = file.filename
+    state["book_metadata"] = book_metadata
     if chapter_source:
         state["chapter_source"] = chapter_source
         state["chapter_filename"] = file.filename
@@ -710,6 +761,7 @@ async def upload_file(file: UploadFile = File(...)):
     return {
         "filename": file.filename,
         "path": file_path,
+        "book_metadata": book_metadata,
         "chapters": chapter_metadata(chapters),
     }
 
@@ -930,10 +982,18 @@ async def save_voice_config(config_data: Dict[str, VoiceConfigItem]):
     return {"status": "saved"}
 
 @app.get("/api/audiobook")
-async def get_audiobook():
+async def get_audiobook(title: str = "", author: str = "", download: bool = False):
     if not os.path.exists(AUDIOBOOK_PATH):
         raise HTTPException(status_code=404, detail="Audiobook not found")
-    return FileResponse(AUDIOBOOK_PATH, filename="audiobook.mp3", media_type="audio/mpeg")
+    filename = "audiobook.mp3"
+    if download:
+        book = _current_book_metadata()
+        state = _read_json(os.path.join(ROOT_DIR, "state.json"), {})
+        filename = project_manager.audiobook_output_filename(
+            {"title": title.strip() or book["title"],
+             "author": author.strip() or book["author"]}, "mp3",
+            epub_chapters=_epub_chapters_from_state(state))
+    return FileResponse(AUDIOBOOK_PATH, filename=filename, media_type="audio/mpeg")
 
 # --- Chunk Management Endpoints ---
 
@@ -1079,17 +1139,26 @@ async def merge_m4b_endpoint(request: M4bExportRequest, background_tasks: Backgr
     def task():
         process_state["m4b_export"]["running"] = True
         process_state["m4b_export"]["logs"] = ["Starting M4B export..."]
+        process_state["m4b_export"]["filename"] = None
         try:
+            book = _current_book_metadata()
             meta = {
-                "title": request.title,
-                "author": request.author,
+                "title": request.title.strip() or book["title"],
+                "author": request.author.strip() or book["author"],
                 "narrator": request.narrator,
                 "year": request.year,
                 "description": request.description,
                 "cover_path": os.path.join(ROOT_DIR, "m4b_cover.jpg") if os.path.exists(os.path.join(ROOT_DIR, "m4b_cover.jpg")) else "",
             }
-            success, msg = project_manager.merge_m4b(per_chunk_chapters=request.per_chunk_chapters, metadata=meta)
+            state = _read_json(os.path.join(ROOT_DIR, "state.json"), {})
+            epub_chapters = _epub_chapters_from_state(state)
+            success, msg = project_manager.merge_m4b(
+                per_chunk_chapters=request.per_chunk_chapters,
+                metadata=meta,
+                epub_chapters=epub_chapters,
+            )
             if success:
+                process_state["m4b_export"]["filename"] = msg
                 process_state["m4b_export"]["logs"].append(f"Export complete: {msg}")
             else:
                 process_state["m4b_export"]["logs"].append(f"Export failed: {msg}")
@@ -1103,9 +1172,17 @@ async def merge_m4b_endpoint(request: M4bExportRequest, background_tasks: Backgr
 
 @app.get("/api/audiobook_m4b")
 async def get_audiobook_m4b():
-    if not os.path.exists(M4B_PATH):
-        raise HTTPException(status_code=404, detail="M4B audiobook not found. Export it first.")
-    return FileResponse(M4B_PATH, filename="audiobook.m4b", media_type="audio/mp4")
+    filename = process_state["m4b_export"].get("filename")
+    path = os.path.join(ROOT_DIR, filename) if filename else M4B_PATH
+    if not os.path.exists(path):
+        # The in-memory export state is lost on restart; fall back to the most
+        # recent M4B in the project root.
+        candidates = glob.glob(os.path.join(ROOT_DIR, "*.m4b"))
+        if not candidates:
+            raise HTTPException(status_code=404, detail="M4B audiobook not found. Export it first.")
+        path = max(candidates, key=os.path.getmtime)
+        filename = os.path.basename(path)
+    return FileResponse(path, filename=filename or "audiobook.m4b", media_type="audio/mp4")
 
 @app.post("/api/m4b_cover")
 async def upload_m4b_cover(file: UploadFile = File(...)):

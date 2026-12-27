@@ -407,3 +407,22 @@ def extract_epub_chapters(epub_path):
 def extract_epub_text(epub_path):
     """Extract plain text from an EPUB in spine order (backwards compatible)."""
     return "\n\n".join(chapter["text"] for chapter in extract_epub_chapters(epub_path))
+
+
+def extract_epub_metadata(epub_path):
+    """Return Dublin Core title/author metadata from an EPUB package document."""
+    from book_metadata import metadata_from_opf
+
+    with zipfile.ZipFile(epub_path, "r") as zf:
+        container = ET.fromstring(zf.read("META-INF/container.xml"))
+        rootfile = next(
+            (element for element in container.iter() if _local_name(element.tag) == "rootfile"),
+            None,
+        )
+        if rootfile is None:
+            return {"title": "", "author": ""}
+        opf_path = rootfile.get("full-path")
+        if not opf_path:
+            return {"title": "", "author": ""}
+        opf = ET.fromstring(zf.read(opf_path))
+    return metadata_from_opf(opf)
